@@ -1,0 +1,4 @@
+# Extra packages to run the FastAPI backend locally (not needed on Streamlit Cloud)
+-r requirements.txt
+fastapi>=0.111
+uvicorn[standard]>=0.30
