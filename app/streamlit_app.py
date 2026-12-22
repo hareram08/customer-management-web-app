@@ -1,16 +1,27 @@
-import os
-
 import pandas as pd
-import requests
 import streamlit as st
 
-API_BASE = os.getenv("API_BASE", "http://127.0.0.1:8000")
+import db
 
 st.set_page_config(page_title="Customer Manager", layout="wide", page_icon="👥")
+
+
+@st.cache_resource
+def setup_database() -> bool:
+    db.init_db()
+    return True
+
+
+setup_database()
 
 # ---------- Sidebar Navigation ----------
 st.sidebar.title("Navigation")
 page = st.sidebar.radio("Select Page", ["Manage Customers", "DB Query"])
+st.sidebar.divider()
+st.sidebar.caption(
+    "Demo app: data is stored in a SQLite file and loaded from an Excel sheet. "
+    "On the hosted version, changes reset when the app restarts."
+)
 
 # ---------- Styling ----------
 st.markdown(
@@ -18,66 +29,57 @@ st.markdown(
     <style>
     .main .block-container {padding-top: 2rem; padding-bottom: 2rem;}
     div[data-testid="stMetric"] {
-        background-color: #f7f9fc;
-        border: 1px solid #e6e9ef;
+        border: 1px solid rgba(128,128,128,0.25);
         border-radius: 10px;
         padding: 14px 18px;
     }
-    .stButton>button {
-        border-radius: 8px;
-        font-weight: 500;
-    }
-    thead tr th {background-color: #f0f2f6 !important;}
+    .stButton>button {border-radius: 8px; font-weight: 500;}
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-# ---------- Header ----------
-header_col1, header_col2 = st.columns([5, 1])
-with header_col1:
-    st.title("👥 Customers Dashboard")
-    st.caption("Manage your customer records — search, add, edit, and delete.")
-with header_col2:
-    st.write("")
-    if st.button("🔄 Refresh", use_container_width=True):
-        st.rerun()
+
+def show_table(frame: pd.DataFrame) -> None:
+    """Show a table; fall back to markdown if pyarrow is unavailable (some Windows setups)."""
+    try:
+        st.dataframe(frame, use_container_width=True, hide_index=True)
+    except Exception:
+        text = frame.astype(str)
+        header = " | ".join(text.columns)
+        sep = " | ".join(["---"] * len(text.columns))
+        body = "\n".join(" | ".join(r) for r in text.values.tolist())
+        st.markdown(f"{header}\n{sep}\n{body}")
 
 
-# ---------- Data fetch ----------
-@st.cache_data(ttl=5)
-def fetch_customers():
-    response = requests.get(f"{API_BASE}/customers", timeout=10)
-    response.raise_for_status()
-    return response.json()
+def refresh() -> None:
+    st.rerun()
 
 
 if page == "Manage Customers":
+    header_col1, header_col2 = st.columns([5, 1])
+    with header_col1:
+        st.title("👥 Customers Dashboard")
+        st.caption("Manage your customer records: search, add, edit and delete.")
+    with header_col2:
+        st.write("")
+        if st.button("🔄 Refresh", use_container_width=True):
+            refresh()
+
     try:
-        customers = fetch_customers()
+        df = db.list_customers()
     except Exception as exc:
         st.error(f"Unable to load customers: {exc}")
         st.stop()
 
-    rows = [{"id": item.get("id"), **item["data"]} for item in customers]
-    df = pd.DataFrame(rows)
-
     if df.empty:
         st.info("No customer records yet. Add one below to get started.")
     else:
-        # ---------- Summary metrics ----------
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Total Customers", len(df))
-        if "Segment" in df.columns:
-            m2.metric("Segments", df["Segment"].nunique())
-        if "Country" in df.columns:
-            m3.metric("Countries", df["Country"].nunique())
-        if "TotalSpend" in df.columns:
-            try:
-                total_spend = pd.to_numeric(df["TotalSpend"], errors="coerce").sum()
-                m4.metric("Total Spend", f"{total_spend:,.0f}")
-            except Exception:
-                pass
+        m2.metric("Segments", df["Segment"].nunique())
+        m3.metric("Countries", df["Country"].nunique())
+        m4.metric("Total Spend", f"{pd.to_numeric(df['TotalSpend'], errors='coerce').sum():,.0f}")
 
     st.divider()
 
@@ -86,49 +88,35 @@ if page == "Manage Customers":
     with search_col:
         search_term = st.text_input("🔍 Search customers", placeholder="Search by name, email, city, ID...")
     with filter_col:
-        segment_options = ["All"] + sorted(df["Segment"].dropna().unique().tolist()) if "Segment" in df.columns else ["All"]
-        segment_filter = st.selectbox("Segment", segment_options)
+        segments = sorted(df["Segment"].dropna().unique().tolist()) if not df.empty else []
+        segment_filter = st.selectbox("Segment", ["All"] + segments)
 
     filtered_df = df.copy()
     if search_term:
-        mask = filtered_df.apply(
-            lambda row: row.astype(str).str.contains(search_term, case=False, na=False).any(),
-            axis=1,
-        )
+        mask = filtered_df.astype(str).apply(
+            lambda col: col.str.contains(search_term, case=False, na=False, regex=False)
+        ).any(axis=1)
         filtered_df = filtered_df[mask]
-    if "Segment" in df.columns and segment_filter != "All":
+    if segment_filter != "All":
         filtered_df = filtered_df[filtered_df["Segment"] == segment_filter]
 
     st.caption(f"Showing {len(filtered_df)} of {len(df)} customers")
-
-    # ---------- Table ----------
     display_cols = [c for c in filtered_df.columns if c != "id"]
-    
-    # Render table as markdown to avoid pyarrow dependency
     if not filtered_df.empty:
-        table_df = filtered_df[display_cols].copy()
-        table_df = table_df.astype(str)
-        
-        header = " | ".join(display_cols)
-        separator = " | ".join(["---"] * len(display_cols))
-        rows_text = []
-        for _, row in table_df.iterrows():
-            rows_text.append(" | ".join(row.values))
-        
-        markdown_table = f"{header}\n{separator}\n" + "\n".join(rows_text)
-        st.markdown(markdown_table)
+        show_table(filtered_df[display_cols])
 
     st.divider()
 
-    # ---------- Edit / Delete panel ----------
+    # ---------- Edit / Delete ----------
     st.subheader("✏️ Edit or Delete a Customer")
     id_options = filtered_df["id"].tolist()
     if id_options:
-        label_col = "CustomerID" if "CustomerID" in filtered_df.columns else display_cols[0]
         selected_id = st.selectbox(
             "Select customer",
             id_options,
-            format_func=lambda i: f"#{i} — {filtered_df.loc[filtered_df['id'] == i, label_col].values[0]}",
+            format_func=lambda i: "#{} — {} {} ({})".format(
+                i, *filtered_df.loc[filtered_df["id"] == i, ["FirstName", "LastName", "CustomerID"]].iloc[0].fillna("")
+            ),
         )
         selected_row = filtered_df[filtered_df["id"] == selected_id].iloc[0]
 
@@ -136,145 +124,94 @@ if page == "Manage Customers":
             edit_cols = st.columns(3)
             new_values = {}
             for idx, col in enumerate(display_cols):
+                value = selected_row[col]
                 with edit_cols[idx % 3]:
-                    new_values[col] = st.text_input(col, value=str(selected_row[col]) if pd.notna(selected_row[col]) else "")
+                    new_values[col] = st.text_input(col, value="" if pd.isna(value) else str(value))
 
-            action_col1, action_col2 = st.columns(2)
-            with action_col1:
+            a1, a2 = st.columns(2)
+            with a1:
                 update_submitted = st.form_submit_button("💾 Save Changes", use_container_width=True)
-            with action_col2:
-                delete_submitted = st.form_submit_button("🗑️ Delete Customer", use_container_width=True, type="secondary")
+            with a2:
+                delete_submitted = st.form_submit_button("🗑️ Delete Customer", use_container_width=True)
 
-            if update_submitted:
-                try:
-                    requests.put(f"{API_BASE}/customers/{selected_id}", json={"data": new_values}, timeout=10)
-                    st.success("Customer updated.")
-                    st.cache_data.clear()
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Update failed: {exc}")
-
-            if delete_submitted:
-                try:
-                    requests.delete(f"{API_BASE}/customers/{selected_id}", timeout=10)
-                    st.success("Customer deleted.")
-                    st.cache_data.clear()
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Delete failed: {exc}")
+        if update_submitted:
+            try:
+                db.update_customer(int(selected_id), new_values)
+                st.success("Customer updated.")
+                refresh()
+            except ValueError as exc:
+                st.error(f"Update failed: {exc}")
+        if delete_submitted:
+            db.delete_customer(int(selected_id))
+            st.success("Customer deleted.")
+            refresh()
+    else:
+        st.caption("No customers match the current search.")
 
     # ---------- Add customer ----------
     st.divider()
     st.subheader("➕ Add Customer")
-    with st.form("add_customer"):
-        add_cols = st.columns(2)
-        with add_cols[0]:
+    with st.form("add_customer", clear_on_submit=True):
+        c1, c2 = st.columns(2)
+        with c1:
             first_name = st.text_input("First Name")
             email = st.text_input("Email")
             phone = st.text_input("Phone")
-        with add_cols[1]:
+            segment = st.selectbox("Segment", ["Consumer", "Corporate", "Home Office"])
+        with c2:
             last_name = st.text_input("Last Name")
             city = st.text_input("City")
-            country = st.text_input("Country")
-
+            country = st.text_input("Country", value="India")
+            orders = st.number_input("Orders", min_value=0, step=1)
         submitted = st.form_submit_button("Add Customer", use_container_width=True)
-        if submitted:
-            if not first_name or not email:
-                st.warning("First Name and Email are required.")
-            else:
-                payload = {
-                    "data": {
-                        "FirstName": first_name,
-                        "LastName": last_name,
-                        "Email": email,
-                        "Phone": phone,
-                        "City": city,
-                        "Country": country,
-                    }
+
+    if submitted:
+        if not first_name or not email:
+            st.warning("First Name and Email are required.")
+        else:
+            db.add_customer(
+                {
+                    "FirstName": first_name,
+                    "LastName": last_name,
+                    "Email": email,
+                    "Phone": phone,
+                    "City": city,
+                    "Country": country,
+                    "Segment": segment,
+                    "Orders": orders,
                 }
-                try:
-                    requests.post(f"{API_BASE}/customers", json=payload, timeout=10)
-                    st.success("Customer added.")
-                    st.cache_data.clear()
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Add failed: {exc}")
+            )
+            st.success("Customer added.")
+            refresh()
 
 elif page == "DB Query":
     st.title("🗄️ Database Query Tool")
-    st.caption("Execute SQL queries directly against the customer database.")
-    
+    st.caption("Run read-only SQL (SELECT) queries on the customers table. Changes are blocked here.")
     st.divider()
-    
-    # Query input
+
+    examples = {
+        "All customers in India": "SELECT * FROM customers WHERE Country = 'India'",
+        "Customers by segment": "SELECT Segment, COUNT(*) AS Customers FROM customers GROUP BY Segment",
+        "Top 5 by total spend": "SELECT FirstName, LastName, TotalSpend FROM customers ORDER BY TotalSpend DESC LIMIT 5",
+    }
+    example = st.selectbox("Example queries", ["(write your own)"] + list(examples))
     query = st.text_area(
         "SQL Query",
+        value=examples.get(example, ""),
         height=150,
-        placeholder="Example: SELECT TOP 5 * FROM [dbo].[customers] WHERE [Country] = 'India'",
+        placeholder="SELECT * FROM customers LIMIT 5",
     )
-    
-    col1, col2 = st.columns([1, 4])
-    with col1:
-        execute_btn = st.button("Execute Query", type="primary", use_container_width=True)
-    with col2:
-        st.write("")
-    
-    if execute_btn:
+
+    if st.button("Execute Query", type="primary"):
         if not query.strip():
             st.warning("Please enter a SQL query.")
         else:
             try:
-                import pyodbc
-                import os
-                
-                DB_SERVER = os.getenv("DB_SERVER", "localhost")
-                DB_PORT = os.getenv("DB_PORT", "1433")
-                DB_USER = os.getenv("DB_USER", "sa")
-                DB_PASSWORD = os.getenv("DB_PASSWORD", "hareram@123")
-                DB_NAME = os.getenv("DB_NAME", "customers")
-                
-                conn_str = (
-                    f"DRIVER={{SQL Server}};"
-                    f"SERVER={DB_SERVER},{DB_PORT};"
-                    f"UID={DB_USER};"
-                    f"PWD={DB_PASSWORD};"
-                    f"TrustServerCertificate=yes;"
-                )
-                
-                conn = pyodbc.connect(conn_str)
-                conn.autocommit = True
-                cursor = conn.cursor()
-                cursor.execute(f"USE [{DB_NAME}]")
-                
-                cursor.execute(query)
-                
-                # Check if query returns results
-                if cursor.description:
-                    rows = cursor.fetchall()
-                    columns = [desc[0] for desc in cursor.description]
-                    
-                    if rows:
-                        # Convert to DataFrame for display
-                        result_df = pd.DataFrame([tuple(row) for row in rows], columns=columns)
-                        
-                        # Render as markdown table
-                        table_df = result_df.astype(str)
-                        header = " | ".join(columns)
-                        separator = " | ".join(["---"] * len(columns))
-                        rows_text = []
-                        for _, row in table_df.iterrows():
-                            rows_text.append(" | ".join(row.values))
-                        
-                        markdown_table = f"{header}\n{separator}\n" + "\n".join(rows_text)
-                        st.success(f"Query executed successfully. ({len(rows)} rows)")
-                        st.markdown(markdown_table)
-                    else:
-                        st.info("Query executed but returned no results.")
+                result = db.run_read_only_query(query)
+                if result.empty:
+                    st.info("Query ran but returned no rows.")
                 else:
-                    conn.commit()
-                    st.success("Query executed successfully (no result set).")
-                
-                conn.close()
+                    st.success(f"Query executed successfully ({len(result)} rows).")
+                    show_table(result)
             except Exception as exc:
                 st.error(f"Query failed: {exc}")
-
