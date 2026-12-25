@@ -45,6 +45,14 @@ def list_customers() -> List[CustomerRead]:
     return [CustomerRead(id=r.pop("id"), data=r) for r in records]
 
 
+@app.get("/customers/{customer_id}", response_model=CustomerRead)
+def get_customer(customer_id: int) -> CustomerRead:
+    record = db.get_customer(customer_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Customer not found")
+    return CustomerRead(id=record.pop("id"), data=record)
+
+
 @app.post("/customers", response_model=CustomerRead)
 def create_customer(payload: CustomerCreate) -> CustomerRead:
     try:
